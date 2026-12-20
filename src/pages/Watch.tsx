@@ -1,4 +1,4 @@
-import { useEffect, useState, useRef, useCallback } from "react";
+import { useEffect, useState, useRef, useCallback, useMemo } from "react";
 import { useParams, Link, useLocation, useNavigate } from "react-router-dom";
 import { api, getImageUrl, searchTmdbWithCache, hasForeignTitleChars, getCachedCanonicalTitle, resolveCanonicalTitleAsync } from "@/lib/api";
 import { getMoviePosterSync } from "@/utils/imageUtils";
@@ -11,6 +11,156 @@ import { motion } from "motion/react";
 import { useDocumentTitle } from "@/hooks/useDocumentTitle";
 import { toMovieTitleCase } from "@/lib/utils";
 import { Skeleton } from "@/components/Skeleton";
+
+type EmbedProvider = 'vidsrc' | 'embedmaster';
+
+const VIDSRC_HOST_SUFFIXES = ['vidsrc.sh', 'vidsrc.me', 'vidsrc.to', 'vidsrc.xyz', 'vidsrc.in', 'vidsrc.pm', 'vidsrc.net', 'vidsrc.cc', 'vidsrc-ip.com'];
+const EMBEDMASTER_HOST_SUFFIXES = ['embedmaster.link', 'embedmaster.com'];
+
+function isAllowedHost(origin: string, suffixes: string[]): boolean {
+  if (!origin) return false;
+  try {
+    const hostname = new URL(origin).hostname.toLowerCase();
+    return suffixes.some((suffix) => hostname === suffix || hostname.endsWith(`.${suffix}`));
+  } catch {
+    return false;
+  }
+}
+
+function isAllowedVidSrcOrigin(origin: string): boolean {
+  return isAllowedHost(origin, VIDSRC_HOST_SUFFIXES);
+}
+
+function isAllowedEmbedMasterOrigin(origin: string): boolean {
+  return isAllowedHost(origin, EMBEDMASTER_HOST_SUFFIXES);
+}
+
+function formatTimestamp(seconds: number): string {
+  const safe = Math.max(0, Math.floor(seconds || 0));
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
+  const pad = (n: number) => n.toString().padStart(2, '0');
+  return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${mins}:${pad(secs)}`;
+}
+
+function extractEmbedDetails(rawUrl?: string): { mediaType: 'movie' | 'tv'; id?: string; season?: string; episode?: string } | null {
+  if (!rawUrl) return null;
+  try {
+    const parsed = new URL(rawUrl);
+    const tvPathMatch = parsed.pathname.match(/\/tv\/([^/]+)\/(\d+)(?:\/|-)?(\d+)/);
+    if (tvPathMatch) {
+      return {
+        mediaType: 'tv',
+        id: tvPathMatch[1],
+        season: String(parseInt(tvPathMatch[2], 10)),
+        episode: String(parseInt(tvPathMatch[3], 10)),
+      };
+    }
+    const moviePathMatch = parsed.pathname.match(/\/movie\/([^/]+)/);
+    if (moviePathMatch) {
+      return { mediaType: 'movie', id: moviePathMatch[1] };
+    }
+    const tvQueryId = parsed.searchParams.get('tmdb') || parsed.searchParams.get('imdb');
+    if (parsed.pathname.includes('/tv') && tvQueryId) {
+      const season = parsed.searchParams.get('season');
+      const episode = parsed.searchParams.get('episode');
+      return {
+        mediaType: 'tv',
+        id: tvQueryId,
+        season: season ? String(parseInt(season, 10)) : undefined,
+        episode: episode ? String(parseInt(episode, 10)) : undefined,
+      };
+    }
+    if (parsed.pathname.includes('/movie') && tvQueryId) {
+      return { mediaType: 'movie', id: tvQueryId };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function buildProgressKeys(
+  provider: EmbedProvider,
+  movie: any,
+  episode: any,
+  embedUrl?: string,
+  eventInfo?: { imdb?: string | null; tmdb?: string | number | null; mediaType?: string | null; season?: string | number | null; episode?: string | number | null }
+): string[] {
+  const keys = new Set<string>();
+  const prefix = provider === 'vidsrc' ? 'vidsrc_progress' : 'embedmaster_progress';
+  const details = extractEmbedDetails(embedUrl);
+
+  const isTv =
+    eventInfo?.mediaType === 'tv' ||
+    details?.mediaType === 'tv' ||
+    movie?.tmdb?.type === 'tv' ||
+    movie?.type === 'series' ||
+    movie?.type === 'tvshows';
+
+  const epMatch = episode?.name?.match(/\d+/) || episode?.slug?.match(/\d+/);
+  const season = String(eventInfo?.season ?? details?.season ?? (movie as any)?.season ?? (movie?.tmdb as any)?.season ?? 1);
+  const ep = String(eventInfo?.episode ?? details?.episode ?? (epMatch ? parseInt(epMatch[0], 10) : 1));
+
+  const candidateIds = [
+    eventInfo?.tmdb,
+    eventInfo?.imdb,
+    details?.id,
+    movie?.tmdb?.id,
+    (movie?.tmdb as any)?.imdb_id,
+  ]
+    .filter((v) => v !== null && v !== undefined && String(v).trim() !== '')
+    .map((v) => String(v).trim());
+
+  for (const id of candidateIds) {
+    keys.add(isTv ? `${prefix}_${id}_${season}_${ep}` : `${prefix}_${id}`);
+  }
+
+  if (keys.size === 0 && movie?.slug) {
+    keys.add(isTv ? `${prefix}_slug_${movie.slug}_${season}_${ep}` : `${prefix}_slug_${movie.slug}`);
+  }
+
+  return Array.from(keys);
+}
+
+function readSavedProgress(keys: string[]): number {
+  try {
+    for (const key of keys) {
+      const raw = localStorage.getItem(key);
+      if (!raw) continue;
+      const num = parseFloat(raw);
+      if (Number.isFinite(num) && num > 5) {
+        return num;
+      }
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  return 0;
+}
+
+function writeSavedProgress(keys: string[], seconds: number): void {
+  if (!Number.isFinite(seconds) || seconds <= 5) return;
+  const val = Math.floor(seconds).toString();
+  try {
+    for (const key of keys) {
+      localStorage.setItem(key, val);
+    }
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function clearSavedProgress(keys: string[]): void {
+  try {
+    for (const key of keys) {
+      localStorage.removeItem(key);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 export default function Watch() {
   const { slug } = useParams<{ slug: string }>();
@@ -29,6 +179,33 @@ export default function Watch() {
     });
   }, [movie]);
 
+  const [episodes, setEpisodes] = useState<any[]>([]);
+  const [currentEpisode, setCurrentEpisode] = useState<any>(null);
+  const [currentServer, setCurrentServer] = useState<string>("");
+  const [loading, setLoading] = useState(true);
+  const [cinemaMode, setCinemaMode] = useState(false);
+  const [autoPlay, setAutoPlay] = useState(true);
+  const [relatedMovies, setRelatedMovies] = useState<any[]>([]);
+  const [loadingRelated, setLoadingRelated] = useState<boolean>(true);
+  const [relatedRetryNonce, setRelatedRetryNonce] = useState<number>(0);
+
+  // Saved progress state (VidSrc & EmbedMaster postMessage API)
+  const iframeRef = useRef<HTMLIFrameElement>(null);
+  const [lastSavedTime, setLastSavedTime] = useState<number>(0);
+
+  // Refs to avoid stale closures inside the window message listener
+  const activeMovieRef = useRef<any>(null);
+  const activeEpisodeRef = useRef<any>(null);
+  const autoPlayRef = useRef<boolean>(true);
+  const hasHandledCompleteRef = useRef<boolean>(false);
+  const handleNextEpisodeRef = useRef<() => void>(() => {});
+
+  useEffect(() => {
+    activeMovieRef.current = movie;
+    activeEpisodeRef.current = currentEpisode;
+    autoPlayRef.current = autoPlay;
+  }, [movie, currentEpisode, autoPlay]);
+
   useEffect(() => {
     const handlePlayerMessage = (event: MessageEvent) => {
       // Peachify
@@ -36,8 +213,9 @@ export default function Watch() {
         if (event.data?.type === 'MEDIA_DATA') {
           localStorage.setItem('peachifyProgress', JSON.stringify(event.data.data));
         }
+        return;
       }
-      
+
       // VidAPI
       if (event.origin === 'https://vaplayer.ru' || event.origin === 'https://vidapi.ru') {
         if (event.data?.type === 'PLAYER_EVENT') {
@@ -45,37 +223,118 @@ export default function Watch() {
           if (player_status === 'playing') {
             const id = player_info.imdb || player_info.tmdb;
             if (id) {
-               const key = player_info.mediaType === 'tv' 
-                 ? `vidapi_progress_${id}_${player_info.season}_${player_info.episode}`
-                 : `vidapi_progress_${id}`;
-               localStorage.setItem(key, player_progress.toString());
+              const key = player_info.mediaType === 'tv'
+                ? `vidapi_progress_${id}_${player_info.season}_${player_info.episode}`
+                : `vidapi_progress_${id}`;
+              localStorage.setItem(key, player_progress.toString());
             }
           }
         }
+        return;
       }
-      
-      // EmbedMaster
-      if (event.data && event.data.source === 'embedmaster_player') {
-        if (event.data.event === 'time' && event.data.info) {
-          // It doesn't send media details easily, so we just save with generic prefix based on URL or assume no auto-resume for now
-          // We can optionally store it if we match with current TMDB id
+
+      // Parse JSON string payloads safely if needed
+      let payload = event.data;
+      if (typeof payload === 'string') {
+        try {
+          payload = JSON.parse(payload);
+        } catch {
+          if (autoPlayRef.current && payload === 'video_ended') {
+            handleNextEpisodeRef.current();
+          }
+          return;
         }
       }
 
-      // vidstuck Watch Progress
-      if (event.origin.includes('vidstuck.cc') && typeof event.data === 'string') {
-        try {
-          const data = JSON.parse(event.data);
-          if (data && data.id && typeof data.timestamp === 'number' && data.timestamp > 0) {
-            const key =
-              (data.type === 'tv' || data.type === 'anime') && data.season != null && data.episode != null
-                ? `vidstuck_progress_${data.id}_${data.season}_${data.episode}`
-                : `vidstuck_progress_${data.id}`;
-            localStorage.setItem(key, Math.floor(data.timestamp).toString());
+      if (!payload || typeof payload !== 'object') return;
+
+      // VidSrc Player Events (https://vidsrc.sh)
+      if (payload.type === 'PLAYER_EVENT' && payload.data && isAllowedVidSrcOrigin(event.origin)) {
+        const { player_info, player_status, player_progress } = payload.data;
+        const progressNum = typeof player_progress === 'number' ? player_progress : parseFloat(player_progress || '0');
+        const keys = buildProgressKeys(
+          'vidsrc',
+          activeMovieRef.current,
+          activeEpisodeRef.current,
+          activeEpisodeRef.current?.link_embed,
+          player_info
+        );
+
+        if (player_status === 'playing' || player_status === 'paused' || player_status === 'seeked') {
+          if (player_status === 'playing') hasHandledCompleteRef.current = false;
+          if (progressNum > 5 && keys.length > 0) {
+            writeSavedProgress(keys, progressNum);
+            setLastSavedTime(progressNum);
           }
-        } catch {
-          // Ignore invalid JSON messages
+        } else if (player_status === 'completed') {
+          if (keys.length > 0) {
+            clearSavedProgress(keys);
+          }
+          setLastSavedTime(0);
+          if (autoPlayRef.current && !hasHandledCompleteRef.current) {
+            hasHandledCompleteRef.current = true;
+            handleNextEpisodeRef.current();
+          }
         }
+        return;
+      }
+
+      // EmbedMaster Player Events (https://embedmaster.link)
+      if (payload.source === 'embedmaster_player' && isAllowedEmbedMasterOrigin(event.origin)) {
+        const eventName = String(payload.event || '').toLowerCase();
+        const info = payload.info;
+        const keys = buildProgressKeys(
+          'embedmaster',
+          activeMovieRef.current,
+          activeEpisodeRef.current,
+          activeEpisodeRef.current?.link_embed
+        );
+
+        const rawTime =
+          typeof info === 'number'
+            ? info
+            : typeof info?.currentTime === 'number'
+            ? info.currentTime
+            : typeof info?.time === 'number'
+            ? info.time
+            : typeof info?.position === 'number'
+            ? info.position
+            : typeof payload.time === 'number'
+            ? payload.time
+            : NaN;
+
+        if (eventName === 'play' || eventName === 'playing') {
+          hasHandledCompleteRef.current = false;
+        } else if (
+          eventName === 'pause' ||
+          eventName === 'paused' ||
+          eventName === 'time' ||
+          eventName === 'timeupdate' ||
+          eventName === 'progress' ||
+          eventName === 'seek' ||
+          eventName === 'seeked'
+        ) {
+          if (Number.isFinite(rawTime) && rawTime > 5 && keys.length > 0) {
+            writeSavedProgress(keys, rawTime);
+            setLastSavedTime(rawTime);
+          }
+        } else if (eventName === 'ended' || eventName === 'complete' || eventName === 'completed') {
+          if (keys.length > 0) {
+            clearSavedProgress(keys);
+          }
+          setLastSavedTime(0);
+          if (autoPlayRef.current && !hasHandledCompleteRef.current) {
+            hasHandledCompleteRef.current = true;
+            handleNextEpisodeRef.current();
+          }
+        }
+        return;
+      }
+
+      // Generic iframe ended fallback
+      if (autoPlayRef.current && payload.event === 'ended' && !hasHandledCompleteRef.current) {
+        hasHandledCompleteRef.current = true;
+        handleNextEpisodeRef.current();
       }
     };
 
@@ -85,28 +344,16 @@ export default function Watch() {
     };
   }, []);
 
-  const [episodes, setEpisodes] = useState<any[]>([]);
-  const [currentEpisode, setCurrentEpisode] = useState<any>(null);
-  
-  const epDisplay = movie?.type === 'series' 
-    ? `Tập ${currentEpisode?.name || ''}` 
+  const epDisplay = movie?.type === 'series'
+    ? `Tập ${currentEpisode?.name || ''}`
     : 'Full';
-    
-  const pageTitle = movie 
-    ? `Xem ${toMovieTitleCase(movie.name)} - ${epDisplay} | Cineverse` 
+
+  const pageTitle = movie
+    ? `Xem ${toMovieTitleCase(movie.name)} - ${epDisplay} | Cineverse`
     : "Đang tải... | Cineverse";
 
   useDocumentTitle(pageTitle);
 
-  const [currentServer, setCurrentServer] = useState<string>("");
-  const [loading, setLoading] = useState(true);
-  const isMobileDevice = typeof navigator !== 'undefined' && /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
-  const [cinemaMode, setCinemaMode] = useState(false);
-  const [autoPlay, setAutoPlay] = useState(true);
-  const [relatedMovies, setRelatedMovies] = useState<any[]>([]);
-  const [loadingRelated, setLoadingRelated] = useState<boolean>(true);
-  const [relatedRetryNonce, setRelatedRetryNonce] = useState<number>(0);
-  
   const location = useLocation();
   const navigate = useNavigate();
   const fromSearch = location.state?.fromSearch;
@@ -172,8 +419,9 @@ export default function Watch() {
         
         const fastSeason = (res.movie as any)?.season;
         const isSeries = isTv || epsCount > 1;
-        const vidstuckBaseParams = 'branding=Cineverse&color=E50914&subtitle=english&overlay=true';
-        const vidstuckTvParams = `${vidstuckBaseParams}&nextEpisode=true&episodeSelector=true&autoplayNextEpisode=true`;
+        const vidsrcId = tmdbId || (res.movie?.tmdb as any)?.imdb_id || '';
+        const vidsrcTvParams = `ds_lang=en&autonext=${autoPlayRef.current ? '1' : '0'}`;
+        const vidsrcMovieParams = 'ds_lang=en';
 
         if (isSeries) {
           let multiSub1Data: any[] = [];
@@ -182,7 +430,7 @@ export default function Watch() {
           if (fetchedEpisodes[0]?.server_data?.length) {
             fetchedEpisodes[0].server_data.forEach((ep) => {
                const epMatch = ep.name.match(/\d+/);
-               // Parse to integer to remove leading zeros for EmbedMaster / vidstuck
+               // Parse to integer to remove leading zeros for EmbedMaster / VidSrc
                const epNum = epMatch ? parseInt(epMatch[0], 10).toString() : '1';
                const seasonNum = fastSeason || (res.movie?.tmdb as any)?.season || 1;
                
@@ -193,11 +441,11 @@ export default function Watch() {
                  link_embed: `https://embedmaster.link/tv/${tmdbId || ''}/${seasonNum}/${epNum}?skin=onyx&welcome_page=on&autoplay=on`
                });
 
-               // Multi-sub #2 (vidstuck)
+               // Multi-sub #2 (VidSrc)
                multiSub2Data.push({
                  ...ep,
-                 slug: ep.slug + '-vidstuck',
-                 link_embed: `https://vidstuck.cc/embed/tv/${tmdbId || ''}/${seasonNum}/${epNum}?${vidstuckTvParams}`
+                 slug: ep.slug + '-vidsrc',
+                 link_embed: `https://vidsrc.sh/embed/tv/${vidsrcId}/${seasonNum}/${epNum}?${vidsrcTvParams}`
                });
             });
           } else {
@@ -210,12 +458,12 @@ export default function Watch() {
               filename: 'Tập 1',
               link_embed: `https://embedmaster.link/tv/${tmdbId || ''}/${seasonNum}/1?skin=onyx&welcome_page=on&autoplay=on`
             });
-            // Multi-sub #2 (vidstuck)
+            // Multi-sub #2 (VidSrc)
             multiSub2Data.push({
               name: 'Tập 1',
-              slug: 'tap-1-vidstuck',
+              slug: 'tap-1-vidsrc',
               filename: 'Tập 1',
-              link_embed: `https://vidstuck.cc/embed/tv/${tmdbId || ''}/${seasonNum}/1?${vidstuckTvParams}`
+              link_embed: `https://vidsrc.sh/embed/tv/${vidsrcId}/${seasonNum}/1?${vidsrcTvParams}`
             });
           }
 
@@ -235,14 +483,14 @@ export default function Watch() {
               link_embed: `https://embedmaster.link/movie/${tmdbId || ''}?skin=onyx&welcome_page=on&autoplay=on`
             }]
           });
-          // Multi-sub #2 (vidstuck)
+          // Multi-sub #2 (VidSrc)
           fetchedEpisodes.push({
             server_name: "Multi-sub #2",
             server_data: [{
               name: 'Full',
-              slug: 'full-vidstuck',
+              slug: 'full-vidsrc',
               filename: 'Full',
-              link_embed: `https://vidstuck.cc/embed/movie/${tmdbId || ''}?${vidstuckBaseParams}`
+              link_embed: `https://vidsrc.sh/embed/movie/${vidsrcId}?${vidsrcMovieParams}`
             }]
           });
         }
@@ -348,21 +596,7 @@ export default function Watch() {
     };
   }, [cinemaMode]);
 
-  useEffect(() => {
-    const handleMessage = (e: MessageEvent) => {
-      // Try to detect video end if the iframe sends a message
-      // Note: This depends on the specific video player implementation in the iframe
-      if (autoPlay && (e.data === 'video_ended' || e.data?.event === 'ended')) {
-        handleNextEpisode();
-      }
-    };
-    window.addEventListener('message', handleMessage);
-    return () => {
-      window.removeEventListener('message', handleMessage);
-    };
-  }, [autoPlay, currentEpisode, currentServer, episodes]);
-
-  const handleNextEpisode = () => {
+  const handleNextEpisode = useCallback(() => {
     if (!currentEpisode || !currentServer || !episodes.length) return;
     
     const server = episodes.find(s => s.server_name === currentServer);
@@ -372,7 +606,11 @@ export default function Watch() {
     if (currentIndex >= 0 && currentIndex < server.server_data.length - 1) {
       setCurrentEpisode(server.server_data[currentIndex + 1]);
     }
-  };
+  }, [currentEpisode, currentServer, episodes]);
+
+  useEffect(() => {
+    handleNextEpisodeRef.current = handleNextEpisode;
+  }, [handleNextEpisode]);
 
   const formatServerDisplayName = (name: string) => {
     if (!name) return '#Vietsub';
@@ -386,26 +624,25 @@ export default function Watch() {
     return clean;
   };
 
-  const isSandboxedContext = (() => {
-    if (typeof window === 'undefined') return false;
-    try {
-      if (window.self !== window.top) return true;
-      if (window.location.ancestorOrigins && window.location.ancestorOrigins.length > 0) return true;
-      return false;
-    } catch {
-      return true;
-    }
-  })();
-
   const isMultiSub = currentServer?.includes('Multi-sub') || currentServer?.toLowerCase().includes('peachify');
-  const isVidstuckActive = currentServer === 'Multi-sub #2' || Boolean(currentEpisode?.link_embed?.includes('vidstuck.cc'));
-  const isExternalTabMultiSub = Boolean(
-    isMultiSub && (
-      !isVidstuckActive ||
-      isSandboxedContext
-    )
-  );
+  const isVidsrcActive = currentServer === 'Multi-sub #2' || Boolean(currentEpisode?.link_embed?.includes('vidsrc.'));
+  const isEmbedMasterActive = currentServer === 'Multi-sub #1' || Boolean(currentEpisode?.link_embed?.includes('embedmaster.'));
+  const activeProvider: EmbedProvider | null = isVidsrcActive ? 'vidsrc' : isEmbedMasterActive ? 'embedmaster' : null;
+  const isExternalTabMultiSub = Boolean(isMultiSub);
   const vietsubServer = episodes.find(s => !s.server_name?.includes('Multi-sub') && !s.server_name?.toLowerCase().includes('peachify')) || episodes[0];
+
+  // Restore saved timestamp label whenever episode/server switches
+  useEffect(() => {
+    hasHandledCompleteRef.current = false;
+
+    if (!activeProvider || !currentEpisode?.link_embed) {
+      setLastSavedTime(0);
+      return;
+    }
+
+    const keys = buildProgressKeys(activeProvider, movie, currentEpisode, currentEpisode.link_embed);
+    setLastSavedTime(readSavedProgress(keys));
+  }, [activeProvider, currentEpisode?.slug, currentEpisode?.link_embed, movie?.slug]);
 
   const handleSwitchToVietsub = () => {
     if (vietsubServer && vietsubServer.server_data?.[0]) {
@@ -565,7 +802,7 @@ export default function Watch() {
     }
 
     if (urlToOpen) {
-      openSinglePlayerTab(urlToOpen, isManualClick);
+      openSinglePlayerTab(getCleanedEmbedUrl(urlToOpen), isManualClick);
     }
     showToast("Đã chuyển sang trình phát Multi-sub #1", "info");
   };
@@ -591,6 +828,102 @@ export default function Watch() {
       return () => clearInterval(interval);
     }
   }, [isStreamBrokenOrTrailer, currentServer, currentEpisode]);
+
+  // Helper to sanitize and apply resume parameters to embed URLs
+  const getCleanedEmbedUrl = useCallback((url: string) => {
+    if (!url) return "";
+    try {
+      const newUrl = new URL(url);
+      newUrl.searchParams.delete('ads');
+      newUrl.searchParams.delete('adt');
+
+      const tmdbId = movie?.tmdb?.id;
+      const isTv = movie?.tmdb?.type === 'tv' || movie?.type === 'series' || movie?.type === 'hoathinh';
+
+      // VidSrc Customization & Auto-resume via startAt
+      if (isAllowedVidSrcOrigin(newUrl.origin)) {
+        if (!newUrl.searchParams.has('ds_lang')) newUrl.searchParams.set('ds_lang', 'en');
+        if (newUrl.pathname.includes('/embed/tv')) {
+          newUrl.searchParams.set('autonext', autoPlayRef.current ? '1' : '0');
+        }
+        const keys = buildProgressKeys('vidsrc', movie, currentEpisode, url);
+        const saved = readSavedProgress(keys);
+        if (saved > 5 && !newUrl.searchParams.has('startAt')) {
+          newUrl.searchParams.set('startAt', Math.floor(saved).toString());
+        }
+        return newUrl.toString();
+      }
+
+      // EmbedMaster Onyx Skin & Autoplay (resume handled via postMessage seek command)
+      if (isAllowedEmbedMasterOrigin(newUrl.origin)) {
+        if (!newUrl.searchParams.has('skin')) newUrl.searchParams.set('skin', 'onyx');
+        if (!newUrl.searchParams.has('welcome_page')) newUrl.searchParams.set('welcome_page', 'on');
+        if (!newUrl.searchParams.has('autoplay')) newUrl.searchParams.set('autoplay', 'on');
+        return newUrl.toString();
+      }
+
+      if (!tmdbId) return newUrl.toString();
+
+      // Peachify Auto-resume
+      if (newUrl.hostname === 'peachify.pro') {
+        try {
+          const savedProgress = JSON.parse(localStorage.getItem('peachifyProgress') || '{}');
+          if (savedProgress[tmdbId]) {
+            const mediaData = savedProgress[tmdbId];
+            let watched = 0;
+            if (isTv) {
+              const season = movie?.tmdb?.season || 1;
+              const epMatch = currentEpisode?.name?.match(/\d+/);
+              const episode = epMatch ? epMatch[0] : '1';
+              const epKey = `s${season}e${episode}`;
+              watched = mediaData.show_progress?.[epKey]?.progress?.watched || 0;
+            } else {
+              watched = mediaData.progress?.watched || 0;
+            }
+            if (watched > 5) {
+              newUrl.searchParams.set('startAt', Math.floor(watched).toString());
+            }
+          }
+        } catch (e) {
+          console.error("Error reading peachify progress", e);
+        }
+      }
+
+      // VidAPI Auto-resume
+      if (newUrl.hostname === 'vaplayer.ru' || newUrl.hostname === 'vidapi.ru') {
+        try {
+          const idMatch = newUrl.pathname.match(/\/embed\/(?:movie|tv)\/([^/]+)/);
+          if (idMatch && idMatch[1]) {
+            const id = idMatch[1];
+            let key = `vidapi_progress_${id}`;
+            if (isTv) {
+              const season = movie?.tmdb?.season || 1;
+              const epMatch = currentEpisode?.name?.match(/\d+/);
+              const episode = epMatch ? epMatch[0] : '1';
+              key = `vidapi_progress_${id}_${season}_${episode}`;
+            }
+            const savedProgress = localStorage.getItem(key);
+            if (savedProgress && parseFloat(savedProgress) > 5) {
+              newUrl.searchParams.set('resumeAt', Math.floor(parseFloat(savedProgress)).toString());
+            }
+          }
+        } catch (e) {
+          console.error("Error reading vidapi progress", e);
+        }
+      }
+
+      return newUrl.toString();
+    } catch {
+      return url;
+    }
+  }, [movie, currentEpisode]);
+
+  // Memoize iframe src strictly per episode/server selection so live progress updates never reload the iframe
+  const activeIframeSrc = useMemo(() => {
+    if (!currentEpisode?.link_embed) return undefined;
+    return getCleanedEmbedUrl(currentEpisode.link_embed) || undefined;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentEpisode?.slug, currentEpisode?.link_embed, currentServer, movie?.tmdb?.id, (movie?.tmdb as any)?.imdb_id]);
 
   if (loading) {
     return (
@@ -641,116 +974,6 @@ export default function Watch() {
   const isWatched = (epName: string) => {
     const historyItem = history.find(h => h?.slug === movie?.slug);
     return historyItem?.currentEpisode === epName;
-  };
-
-  // Hàm "Làm sạch" link Embed (Xử lý chuỗi quảng cáo nếu có)
-  const getCleanedEmbedUrl = (url: string) => {
-    if (!url) return "";
-    try {
-      const newUrl = new URL(url);
-      newUrl.searchParams.delete('ads');
-      newUrl.searchParams.delete('adt');
-      
-      const tmdbId = movie?.tmdb?.id;
-      const isTv = movie?.tmdb?.type === 'tv' || movie?.type === 'series' || movie?.type === 'hoathinh';
-
-      // vidstuck Customization & Auto-resume (works even without movie.tmdb.id if ID is in URL)
-      if (newUrl.hostname === 'vidstuck.cc' || newUrl.hostname.endsWith('.vidstuck.cc')) {
-        if (!newUrl.searchParams.has('branding')) newUrl.searchParams.set('branding', 'Cineverse');
-        if (!newUrl.searchParams.has('color')) newUrl.searchParams.set('color', 'E50914');
-        if (!newUrl.searchParams.has('subtitle')) newUrl.searchParams.set('subtitle', 'english');
-        if (!newUrl.searchParams.has('overlay')) newUrl.searchParams.set('overlay', 'true');
-
-        const tvMatch = newUrl.pathname.match(/\/embed\/tv\/([^/]+)\/(\d+)\/(\d+)/);
-        const movieMatch = newUrl.pathname.match(/\/embed\/movie\/([^/]+)/);
-        if (tvMatch) {
-          if (!newUrl.searchParams.has('nextEpisode')) newUrl.searchParams.set('nextEpisode', 'true');
-          if (!newUrl.searchParams.has('episodeSelector')) newUrl.searchParams.set('episodeSelector', 'true');
-          if (!newUrl.searchParams.has('autoplayNextEpisode')) newUrl.searchParams.set('autoplayNextEpisode', 'true');
-          try {
-            const key = `vidstuck_progress_${tvMatch[1]}_${tvMatch[2]}_${tvMatch[3]}`;
-            const saved = localStorage.getItem(key);
-            if (saved && parseFloat(saved) > 5 && !newUrl.searchParams.has('progress')) {
-              newUrl.searchParams.set('progress', Math.floor(parseFloat(saved)).toString());
-            }
-          } catch (e) {
-            console.error("Error reading vidstuck TV progress", e);
-          }
-        } else if (movieMatch) {
-          try {
-            const key = `vidstuck_progress_${movieMatch[1]}`;
-            const saved = localStorage.getItem(key);
-            if (saved && parseFloat(saved) > 5 && !newUrl.searchParams.has('progress')) {
-              newUrl.searchParams.set('progress', Math.floor(parseFloat(saved)).toString());
-            }
-          } catch (e) {
-            console.error("Error reading vidstuck movie progress", e);
-          }
-        }
-        return newUrl.toString();
-      }
-
-      if (!tmdbId) return newUrl.toString();
-
-      // Peachify Auto-resume
-      if (newUrl.hostname === 'peachify.pro') {
-        try {
-          const savedProgress = JSON.parse(localStorage.getItem('peachifyProgress') || '{}');
-          if (savedProgress[tmdbId]) {
-            const mediaData = savedProgress[tmdbId];
-            let watched = 0;
-            if (isTv) {
-              const season = movie?.tmdb?.season || 1;
-              const epMatch = currentEpisode?.name?.match(/\d+/);
-              const episode = epMatch ? epMatch[0] : '1';
-              const epKey = `s${season}e${episode}`;
-              watched = mediaData.show_progress?.[epKey]?.progress?.watched || 0;
-            } else {
-              watched = mediaData.progress?.watched || 0;
-            }
-            if (watched > 5) {
-              newUrl.searchParams.set('startAt', Math.floor(watched).toString());
-            }
-          }
-        } catch (e) {
-          console.error("Error reading peachify progress", e);
-        }
-      }
-      
-      // VidAPI Auto-resume
-      if (newUrl.hostname === 'vaplayer.ru' || newUrl.hostname === 'vidapi.ru') {
-        try {
-          const idMatch = newUrl.pathname.match(/\/embed\/(?:movie|tv)\/([^/]+)/);
-          if (idMatch && idMatch[1]) {
-             const id = idMatch[1];
-             let key = `vidapi_progress_${id}`;
-             if (isTv) {
-               const season = movie?.tmdb?.season || 1;
-               const epMatch = currentEpisode?.name?.match(/\d+/);
-               const episode = epMatch ? epMatch[0] : '1';
-               key = `vidapi_progress_${id}_${season}_${episode}`;
-             }
-             const savedProgress = localStorage.getItem(key);
-             if (savedProgress && parseFloat(savedProgress) > 5) {
-               newUrl.searchParams.set('resumeAt', Math.floor(parseFloat(savedProgress)).toString());
-             }
-          }
-        } catch (e) {
-          console.error("Error reading vidapi progress", e);
-        }
-      }
-
-      // EmbedMaster Onyx Skin & Autoplay
-      if (newUrl.hostname === 'embedmaster.link') {
-        if (!newUrl.searchParams.has('skin')) newUrl.searchParams.set('skin', 'onyx');
-        if (!newUrl.searchParams.has('welcome_page')) newUrl.searchParams.set('welcome_page', 'on');
-        if (!newUrl.searchParams.has('autoplay')) newUrl.searchParams.set('autoplay', 'on');
-      }
-      
-      return newUrl.toString();
-    } catch (e) {
-      return url;
-    }
   };
 
   return (
@@ -811,17 +1034,13 @@ export default function Watch() {
                   <span>Nguồn: {currentServer || "Multi-sub #1"}</span>
                 </div>
 
-                {/* Main Heading requested by user */}
+                {/* Main Heading */}
                 <h3 className="text-base sm:text-lg md:text-xl lg:text-2xl font-heading font-extrabold text-white leading-snug mb-2 tracking-wide drop-shadow-md">
-                  {isVidstuckActive && isSandboxedContext
-                    ? "Trình phát Multi-sub #2 đang mở ở cửa sổ mới."
-                    : "Nguồn phụ đang mở ở cửa sổ mới."}
+                  Nguồn phụ đang mở ở cửa sổ mới.
                 </h3>
 
                 <p className="text-gray-300 text-xs sm:text-sm mb-6 max-w-sm leading-relaxed font-medium">
-                  {isVidstuckActive && isSandboxedContext
-                    ? "Khung xem trước bị giới hạn Sandbox nên trình phát được mở sang tab mới để phát ổn định."
-                    : "Nếu xảy ra sự cố trong quá trình phát, vui lòng thử lại nguồn chính."}
+                  Nếu xảy ra sự cố trong quá trình phát, vui lòng thử lại nguồn chính.
                 </p>
 
                 {/* Action buttons */}
@@ -837,7 +1056,7 @@ export default function Watch() {
                     className="bg-[#E50914] hover:bg-red-700 text-white w-full sm:w-auto min-h-[48px] px-5 py-2.5 rounded-lg font-bold text-xs sm:text-sm flex items-center justify-center gap-2 transition-all shadow-[0_4px_20px_rgba(229,9,20,0.4)] hover:scale-105 active:scale-95 cursor-pointer"
                   >
                     <ExternalLink className="w-4 h-4" />
-                    <span>{isVidstuckActive && isSandboxedContext ? "Mở trình phát trong tab mới" : "Mở lại tab mới"}</span>
+                    <span>Mở lại tab mới</span>
                   </button>
 
                   {vietsubServer && (
@@ -886,8 +1105,10 @@ export default function Watch() {
             </div>
           ) : currentEpisode?.link_embed ? (
             <iframe
+              ref={iframeRef}
+              id={isEmbedMasterActive ? "embedmaster_iframe" : "cineverse_player_iframe"}
               key={currentEpisode?.slug || currentEpisode?.link_embed || currentServer}
-              src={getCleanedEmbedUrl(currentEpisode.link_embed) || undefined}
+              src={activeIframeSrc}
               title={currentEpisode.name || "Video player"}
               width="100%"
               height="100%"
@@ -917,83 +1138,88 @@ export default function Watch() {
 
         {/* Player Controls Bar */}
         <div className={cn(
-          "flex flex-wrap items-center justify-between bg-[#121212] p-4 rounded-xl border border-white/5 shadow-sm mb-8 gap-4 transition-all duration-500",
+          "bg-[#121212] p-4 rounded-xl border border-white/5 shadow-sm mb-8 transition-all duration-500",
           cinemaMode ? "relative z-50" : ""
         )}>
-          {/* Nhóm bên trái: Settings & Cinema Mode */}
-          <div className="flex items-center gap-4 overflow-x-auto custom-scrollbar pb-1 sm:pb-0 w-full sm:w-auto">
-            <button className="flex items-center gap-2 text-sm font-medium text-[#A0A0A0] hover:text-white transition-colors whitespace-nowrap bg-[#2A2A2A] px-3 py-1.5 rounded-lg">
-              <Settings className="w-4 h-4" /> 
-              Chất lượng: {movie?.quality?.toUpperCase() === 'FHD' ? '1080p' : movie?.quality?.toUpperCase() === 'HD' ? '720p' : movie?.quality || 'Tự động'}
-            </button>
-            
-            <button className="flex items-center gap-2 text-sm font-medium text-[#A0A0A0] hover:text-white transition-colors whitespace-nowrap bg-[#2A2A2A] px-3 py-1.5 rounded-lg">
-              <Volume2 className="w-4 h-4" /> 
-              Audio: Gốc
-            </button>
-            
-            <button 
-              onClick={() => setCinemaMode(!cinemaMode)}
-              className={cn(
-                "flex items-center gap-2 text-sm font-medium transition-colors whitespace-nowrap px-3 py-1.5 rounded-lg",
-                cinemaMode 
-                  ? "bg-[#E50914] text-white shadow-[0_0_15px_rgba(229,9,20,0.4)]" 
-                  : "text-[#A0A0A0] hover:text-white bg-[#2A2A2A]"
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            {/* Nhóm bên trái: Settings & Cinema Mode */}
+            <div className="flex items-center gap-4 overflow-x-auto custom-scrollbar pb-1 sm:pb-0 w-full sm:w-auto">
+              <button className="flex items-center gap-2 text-sm font-medium text-[#A0A0A0] hover:text-white transition-colors whitespace-nowrap bg-[#2A2A2A] px-3 py-1.5 rounded-lg">
+                <Settings className="w-4 h-4" /> 
+                Chất lượng: {movie?.quality?.toUpperCase() === 'FHD' ? '1080p' : movie?.quality?.toUpperCase() === 'HD' ? '720p' : movie?.quality || 'Tự động'}
+              </button>
+              
+              <button className="flex items-center gap-2 text-sm font-medium text-[#A0A0A0] hover:text-white transition-colors whitespace-nowrap bg-[#2A2A2A] px-3 py-1.5 rounded-lg">
+                <Volume2 className="w-4 h-4" /> 
+                Audio: Gốc
+              </button>
+              
+              <button 
+                onClick={() => setCinemaMode(!cinemaMode)}
+                className={cn(
+                  "flex items-center gap-2 text-sm font-medium transition-colors whitespace-nowrap px-3 py-1.5 rounded-lg cursor-pointer",
+                  cinemaMode 
+                    ? "bg-[#E50914] text-white shadow-[0_0_15px_rgba(229,9,20,0.4)]" 
+                    : "text-[#A0A0A0] hover:text-white bg-[#2A2A2A]"
+                )}
+              >
+                <Film className="w-4 h-4" />
+                Rạp phim: {cinemaMode ? 'Bật' : 'Tắt'}
+              </button>
+
+              {currentEpisode?.link_embed && (
+                <button
+                  onClick={() => {
+                    if (currentEpisode?.link_embed) {
+                      openSinglePlayerTab(getCleanedEmbedUrl(currentEpisode.link_embed), true);
+                    }
+                  }}
+                  className="flex items-center gap-2 text-sm font-medium text-[#A0A0A0] hover:text-white transition-colors whitespace-nowrap bg-[#2A2A2A] px-3 py-1.5 rounded-lg hover:bg-white/10 cursor-pointer"
+                  title="Mở trình phát trong tab mới nếu gặp sự cố iframe/sandbox"
+                >
+                  <ExternalLink className="w-4 h-4 text-[#E50914]" />
+                  Mở trong tab mới
+                </button>
               )}
-            >
-              <Film className="w-4 h-4" />
-              Rạp phim: {cinemaMode ? 'Bật' : 'Tắt'}
-            </button>
 
-            {currentEpisode?.link_embed && (
-              <button
-                onClick={() => {
-                  if (currentEpisode?.link_embed) {
-                    openSinglePlayerTab(getCleanedEmbedUrl(currentEpisode.link_embed), true);
-                  }
-                }}
-                className="flex items-center gap-2 text-sm font-medium text-[#A0A0A0] hover:text-white transition-colors whitespace-nowrap bg-[#2A2A2A] px-3 py-1.5 rounded-lg hover:bg-white/10 cursor-pointer"
-                title="Mở trình phát trong tab mới nếu gặp sự cố iframe/sandbox"
-              >
-                <ExternalLink className="w-4 h-4 text-[#E50914]" />
-                Mở trong tab mới
-              </button>
-            )}
-
-            {!isExternalTabMultiSub && episodes.some(s => s.server_name?.includes('Multi-sub')) && (
-              <button
-                onClick={() => triggerMultiSubAuto(true)}
-                className="flex items-center gap-2 text-sm font-medium text-[#A0A0A0] hover:text-white transition-colors whitespace-nowrap bg-[#2A2A2A] px-3 py-1.5 rounded-lg hover:bg-white/10 cursor-pointer"
-                title="Chuyển sang nguồn phụ Multi-sub #1"
-              >
-                <Sparkles className="w-4 h-4 text-yellow-400" />
-                <span>Nguồn phụ #1</span>
-              </button>
-            )}
-          </div>
-          
-          {/* Nhóm bên phải: Status & Auto-play */}
-          <div className="flex items-center gap-6 w-full sm:w-auto justify-between sm:justify-end border-t sm:border-t-0 border-white/5 pt-3 sm:pt-0">
-            <div className="flex items-center gap-2 text-sm font-medium text-[#10B981]">
-              <span className="relative flex h-2 w-2">
-                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#10B981] opacity-75"></span>
-                <span className="relative inline-flex rounded-full h-2 w-2 bg-[#10B981]"></span>
-              </span>
-              Đã lưu tiến trình
+              {!isMultiSub && episodes.some(s => s.server_name?.includes('Multi-sub')) && (
+                <button
+                  onClick={() => triggerMultiSubAuto(true)}
+                  className="flex items-center gap-2 text-sm font-medium text-[#A0A0A0] hover:text-white transition-colors whitespace-nowrap bg-[#2A2A2A] px-3 py-1.5 rounded-lg hover:bg-white/10 cursor-pointer"
+                  title="Chuyển sang nguồn phụ Multi-sub #1"
+                >
+                  <Sparkles className="w-4 h-4 text-yellow-400" />
+                  <span>Nguồn phụ #1</span>
+                </button>
+              )}
             </div>
+            
+            {/* Nhóm bên phải: Status & Auto-play */}
+            <div className="flex items-center gap-6 w-full sm:w-auto justify-between sm:justify-end border-t sm:border-t-0 border-white/5 pt-3 sm:pt-0">
+              {lastSavedTime > 5 ? (
+                <div className="flex items-center gap-2 text-sm font-medium text-[#10B981] tabular-nums">
+                  <span className="h-2 w-2 rounded-full bg-[#10B981]" />
+                  Đã lưu {formatTimestamp(lastSavedTime)}
+                </div>
+              ) : (
+                <div className="flex items-center gap-2 text-sm font-medium text-[#A0A0A0]">
+                  Tự động lưu tiến trình
+                </div>
+              )}
 
-            <label className="flex items-center gap-2 cursor-pointer">
-              <span className="text-sm font-medium text-[#A0A0A0]">Tự động chuyển tập</span>
-              <div className="relative">
-                <input 
-                  type="checkbox" 
-                  className="sr-only peer" 
-                  checked={autoPlay}
-                  onChange={(e) => setAutoPlay(e.target.checked)}
-                />
-                <div className="w-9 h-5 bg-gray-600 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-[#E50914]"></div>
-              </div>
-            </label>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <span className="text-sm font-medium text-[#A0A0A0]">Tự động chuyển tập</span>
+                <div className="relative">
+                  <input 
+                    type="checkbox" 
+                    className="sr-only peer" 
+                    checked={autoPlay}
+                    onChange={(e) => setAutoPlay(e.target.checked)}
+                  />
+                  <div className="w-9 h-5 bg-gray-600 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-[#E50914]"></div>
+                </div>
+              </label>
+            </div>
           </div>
         </div>
 
@@ -1068,10 +1294,7 @@ export default function Watch() {
                         {server.server_data.map((ep: any, idx: number) => {
                           const isCurrent = currentEpisode?.slug === ep.slug && currentServer === server.server_name;
                           const watched = isWatched(ep.name);
-                          const isExternalTabServer = isMultiSubServer && (
-                            (server.server_name !== 'Multi-sub #2' && !ep.link_embed?.includes('vidstuck.cc')) ||
-                            isSandboxedContext
-                          );
+                          const isExternalTabServer = isMultiSubServer;
                           
                           return (
                             <button
