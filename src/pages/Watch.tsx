@@ -162,6 +162,57 @@ function clearSavedProgress(keys: string[]): void {
   }
 }
 
+const OPENED_PLAYER_KEYS_STORAGE = 'cineverse_opened_player_keys';
+const IDENTITY_QUERY_PARAMS = ['tmdb', 'imdb', 'season', 'episode'];
+const openedPlayerKeysMemory = new Set<string>();
+
+function hydrateOpenedPlayerKeys(): Set<string> {
+  if (openedPlayerKeysMemory.size > 0) return openedPlayerKeysMemory;
+  try {
+    const raw = sessionStorage.getItem(OPENED_PLAYER_KEYS_STORAGE);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (typeof item === 'string' && item) {
+            openedPlayerKeysMemory.add(item);
+          }
+        }
+      }
+    }
+  } catch {
+    // Ignore sessionStorage errors
+  }
+  return openedPlayerKeysMemory;
+}
+
+function recordOpenedPlayerKey(key: string): void {
+  if (!key) return;
+  const set = hydrateOpenedPlayerKeys();
+  set.add(key);
+  try {
+    sessionStorage.setItem(OPENED_PLAYER_KEYS_STORAGE, JSON.stringify(Array.from(set)));
+  } catch {
+    // Ignore sessionStorage errors
+  }
+}
+
+function normalizePlayerKey(rawUrl: string): string {
+  if (!rawUrl) return '';
+  try {
+    const parsed = new URL(rawUrl);
+    const base = `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '').toLowerCase();
+    const idParts: string[] = [];
+    for (const param of IDENTITY_QUERY_PARAMS) {
+      const val = parsed.searchParams.get(param);
+      if (val) idParts.push(`${param}=${val.toLowerCase()}`);
+    }
+    return idParts.length > 0 ? `${base}?${idParts.join('&')}` : base;
+  } catch {
+    return rawUrl.trim().toLowerCase();
+  }
+}
+
 export default function Watch() {
   const { slug } = useParams<{ slug: string }>();
   const [movie, setMovie] = useState<any>(null);
@@ -646,7 +697,6 @@ export default function Watch() {
 
   const handleSwitchToVietsub = () => {
     if (vietsubServer && vietsubServer.server_data?.[0]) {
-      hasAutoOpenedRef.current = false;
       setCurrentServer(vietsubServer.server_name);
       setCurrentEpisode(vietsubServer.server_data[0]);
       showToast(`Đã chuyển sang server ${formatServerDisplayName(vietsubServer.server_name)}`, "info");
@@ -669,63 +719,62 @@ export default function Watch() {
 
   const isStreamBrokenOrTrailer = Boolean(!loading && movie && currentEpisode && !isMultiSub && (isLinkBroken || isOnlyTrailer));
 
-  // Centralized, debounced single-tab launcher using dedicated '_cineverse_player' window
+  // Fresh-tab launcher (_blank + noopener,noreferrer) with session-scoped per-URL/episode deduplication
+  // Never reuses a named target so existing tabs (like YouTube) can never be overwritten.
   const lastOpenedTimeRef = useRef<number>(0);
-  const lastOpenedUrlRef = useRef<string>('');
+  const [, setOpenedTabRevision] = useState<number>(0);
 
-  const openSinglePlayerTab = useCallback((rawUrl: string, force = false) => {
-    if (!rawUrl) return;
+  const openPlayerTab = useCallback((rawUrl: string, options: { force?: boolean } = {}) => {
+    if (!rawUrl) return false;
+    const force = Boolean(options.force);
     const now = Date.now();
-    // Strictly prevent double-triggers within 1200ms
-    if (!force && (now - lastOpenedTimeRef.current < 1200 || (lastOpenedUrlRef.current === rawUrl && now - lastOpenedTimeRef.current < 2500))) {
-      return;
+
+    // Always debounce rapid double-clicks (< 1200ms)
+    if (now - lastOpenedTimeRef.current < 1200) {
+      return false;
     }
+
+    const dedupeKey = normalizePlayerKey(rawUrl);
+    const openedSet = hydrateOpenedPlayerKeys();
+
+    // Only block duplicate opens for the exact same movie/episode URL
+    if (!force && dedupeKey && openedSet.has(dedupeKey)) {
+      showToast('Tập phim này đã được mở trong tab trước đó. Bấm "Mở lại tab mới" nếu bạn đã đóng.', "info");
+      return false;
+    }
+
     lastOpenedTimeRef.current = now;
-    lastOpenedUrlRef.current = rawUrl;
+    if (dedupeKey) {
+      recordOpenedPlayerKey(dedupeKey);
+      setOpenedTabRevision((r) => r + 1);
+    }
 
     let targetUrl = rawUrl;
     if (targetUrl.includes('vaplayer.ru') || targetUrl.includes('vidapi.ru')) {
       targetUrl += (targetUrl.includes('?') ? '&' : '?') + 'autoplay=1';
     }
 
-    try {
-      // Use named target window '_cineverse_player' to reuse the same tab and prevent tab clutter
-      const win = window.open(targetUrl, '_cineverse_player');
-      if (win) {
-        try {
-          win.focus?.();
-        } catch {
-          // ignore cross-origin focus restriction
-        }
-      } else {
-        // Fallback for browsers that block window.open without direct user gesture
-        const a = document.createElement('a');
-        a.href = targetUrl;
-        a.target = '_cineverse_player';
-        a.rel = 'noopener noreferrer';
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-      }
-    } catch (err) {
-      console.warn('Single tab dispatcher error:', err);
+    const openViaAnchor = () => {
       const a = document.createElement('a');
       a.href = targetUrl;
-      a.target = '_cineverse_player';
+      a.target = '_blank';
       a.rel = 'noopener noreferrer';
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
-    }
-  }, []);
+    };
 
-  const hasAutoOpenedRef = useRef<boolean>(false);
-  useEffect(() => {
-    if (!loading && isExternalTabMultiSub && currentEpisode?.link_embed && !hasAutoOpenedRef.current) {
-      hasAutoOpenedRef.current = true;
-      openSinglePlayerTab(getCleanedEmbedUrl(currentEpisode.link_embed));
+    try {
+      const win = window.open(targetUrl, '_blank', 'noopener,noreferrer');
+      if (!win) {
+        openViaAnchor();
+      }
+    } catch (err) {
+      console.warn('Player tab launcher error:', err);
+      openViaAnchor();
     }
-  }, [loading, isExternalTabMultiSub, currentEpisode, openSinglePlayerTab]);
+    return true;
+  }, [showToast]);
 
   const [autoRedirectTimer, setAutoRedirectTimer] = useState<number>(5);
   const hasTriggeredRef = useRef<boolean>(false);
@@ -786,7 +835,6 @@ export default function Watch() {
       : `https://embedmaster.link/movie/${tmdbId || ''}?skin=onyx&welcome_page=on&autoplay=on`;
     const urlToOpen = targetEp?.link_embed || fallbackUrl;
 
-    hasAutoOpenedRef.current = true;
     if (multiSubServerObj && targetEp) {
       setCurrentServer(multiSubServerObj.server_name);
       setCurrentEpisode(targetEp);
@@ -801,10 +849,15 @@ export default function Watch() {
       });
     }
 
-    if (urlToOpen) {
-      openSinglePlayerTab(getCleanedEmbedUrl(urlToOpen), isManualClick);
+    if (isManualClick && urlToOpen) {
+      openPlayerTab(getCleanedEmbedUrl(urlToOpen), { force: true });
     }
-    showToast("Đã chuyển sang trình phát Multi-sub #1", "info");
+    showToast(
+      isManualClick
+        ? "Đã chuyển sang trình phát Multi-sub #1"
+        : "Đã chuyển sang Multi-sub #1 — bấm \"Mở tab mới\" để phát.",
+      "info"
+    );
   };
 
   useEffect(() => {
@@ -1036,11 +1089,11 @@ export default function Watch() {
 
                 {/* Main Heading */}
                 <h3 className="text-base sm:text-lg md:text-xl lg:text-2xl font-heading font-extrabold text-white leading-snug mb-2 tracking-wide drop-shadow-md">
-                  Nguồn phụ đang mở ở cửa sổ mới.
+                  Nguồn phụ sẵn sàng mở trong tab mới.
                 </h3>
 
                 <p className="text-gray-300 text-xs sm:text-sm mb-6 max-w-sm leading-relaxed font-medium">
-                  Nếu xảy ra sự cố trong quá trình phát, vui lòng thử lại nguồn chính.
+                  Mỗi phim/tập sẽ mở ở tab mới riêng biệt và không ghi đè các tab khác bạn đang mở.
                 </p>
 
                 {/* Action buttons */}
@@ -1048,7 +1101,7 @@ export default function Watch() {
                   <button
                     onClick={() => {
                       if (currentEpisode?.link_embed) {
-                        openSinglePlayerTab(getCleanedEmbedUrl(currentEpisode.link_embed), true);
+                        openPlayerTab(getCleanedEmbedUrl(currentEpisode.link_embed), { force: true });
                       } else {
                         triggerMultiSubAuto(true);
                       }
@@ -1056,7 +1109,7 @@ export default function Watch() {
                     className="bg-[#E50914] hover:bg-red-700 text-white w-full sm:w-auto min-h-[48px] px-5 py-2.5 rounded-lg font-bold text-xs sm:text-sm flex items-center justify-center gap-2 transition-all shadow-[0_4px_20px_rgba(229,9,20,0.4)] hover:scale-105 active:scale-95 cursor-pointer"
                   >
                     <ExternalLink className="w-4 h-4" />
-                    <span>Mở lại tab mới</span>
+                    <span>{currentEpisode?.link_embed && hydrateOpenedPlayerKeys().has(normalizePlayerKey(currentEpisode.link_embed)) ? 'Mở lại tab mới' : 'Mở tab mới'}</span>
                   </button>
 
                   {vietsubServer && (
@@ -1171,11 +1224,11 @@ export default function Watch() {
                 <button
                   onClick={() => {
                     if (currentEpisode?.link_embed) {
-                      openSinglePlayerTab(getCleanedEmbedUrl(currentEpisode.link_embed), true);
+                      openPlayerTab(getCleanedEmbedUrl(currentEpisode.link_embed), { force: true });
                     }
                   }}
                   className="flex items-center gap-2 text-sm font-medium text-[#A0A0A0] hover:text-white transition-colors whitespace-nowrap bg-[#2A2A2A] px-3 py-1.5 rounded-lg hover:bg-white/10 cursor-pointer"
-                  title="Mở trình phát trong tab mới nếu gặp sự cố iframe/sandbox"
+                  title="Mở trình phát trong tab mới riêng biệt"
                 >
                   <ExternalLink className="w-4 h-4 text-[#E50914]" />
                   Mở trong tab mới
@@ -1301,8 +1354,7 @@ export default function Watch() {
                               key={idx}
                               onClick={() => {
                                 if (isExternalTabServer && ep.link_embed) {
-                                  hasAutoOpenedRef.current = true;
-                                  openSinglePlayerTab(getCleanedEmbedUrl(ep.link_embed), true);
+                                  openPlayerTab(getCleanedEmbedUrl(ep.link_embed), { force: false });
                                 }
                                 setCurrentEpisode(ep);
                                 setCurrentServer(server.server_name);
