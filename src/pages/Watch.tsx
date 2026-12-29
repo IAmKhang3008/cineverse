@@ -165,6 +165,7 @@ function clearSavedProgress(keys: string[]): void {
 const OPENED_PLAYER_KEYS_STORAGE = 'cineverse_opened_player_keys';
 const IDENTITY_QUERY_PARAMS = ['tmdb', 'imdb', 'season', 'episode'];
 const openedPlayerKeysMemory = new Set<string>();
+let lastGlobalPlayerOpenTime = 0;
 
 function hydrateOpenedPlayerKeys(): Set<string> {
   if (openedPlayerKeysMemory.size > 0) return openedPlayerKeysMemory;
@@ -719,9 +720,10 @@ export default function Watch() {
 
   const isStreamBrokenOrTrailer = Boolean(!loading && movie && currentEpisode && !isMultiSub && (isLinkBroken || isOnlyTrailer));
 
-  // Fresh-tab launcher (_blank + noopener,noreferrer) with session-scoped per-URL/episode deduplication
-  // Never reuses a named target so existing tabs (like YouTube) can never be overwritten.
-  const lastOpenedTimeRef = useRef<number>(0);
+  // Single-fire fresh-tab launcher (_blank + noopener,noreferrer).
+  // Previously, window.open(..., 'noopener,noreferrer') always returned null per HTML spec,
+  // which triggered the anchor fallback and opened TWO identical tabs every click.
+  // Using a single anchor click guarantees exactly one fresh tab without overwriting any existing tab.
   const [, setOpenedTabRevision] = useState<number>(0);
 
   const openPlayerTab = useCallback((rawUrl: string, options: { force?: boolean } = {}) => {
@@ -729,8 +731,8 @@ export default function Watch() {
     const force = Boolean(options.force);
     const now = Date.now();
 
-    // Always debounce rapid double-clicks (< 1200ms)
-    if (now - lastOpenedTimeRef.current < 1200) {
+    // Module-level lock prevents duplicate launches across rapid double-clicks or re-renders (< 1200ms)
+    if (now - lastGlobalPlayerOpenTime < 1200) {
       return false;
     }
 
@@ -743,7 +745,7 @@ export default function Watch() {
       return false;
     }
 
-    lastOpenedTimeRef.current = now;
+    lastGlobalPlayerOpenTime = now;
     if (dedupeKey) {
       recordOpenedPlayerKey(dedupeKey);
       setOpenedTabRevision((r) => r + 1);
@@ -754,25 +756,14 @@ export default function Watch() {
       targetUrl += (targetUrl.includes('?') ? '&' : '?') + 'autoplay=1';
     }
 
-    const openViaAnchor = () => {
-      const a = document.createElement('a');
-      a.href = targetUrl;
-      a.target = '_blank';
-      a.rel = 'noopener noreferrer';
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-    };
-
-    try {
-      const win = window.open(targetUrl, '_blank', 'noopener,noreferrer');
-      if (!win) {
-        openViaAnchor();
-      }
-    } catch (err) {
-      console.warn('Player tab launcher error:', err);
-      openViaAnchor();
-    }
+    const a = document.createElement('a');
+    a.href = targetUrl;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
     return true;
   }, [showToast]);
 
