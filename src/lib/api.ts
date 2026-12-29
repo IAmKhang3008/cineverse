@@ -2310,20 +2310,26 @@ export const api = {
 
   getRelatedMovies: async (
     movie: any,
-    options: { limit?: number; excludeSlugs?: string[] } = {}
+    options: {
+      limit?: number;
+      excludeSlugs?: string[];
+      excludeTmdbIds?: (string | number)[];
+      excludeTitles?: string[];
+    } = {}
   ): Promise<NormalizedMovie[]> => {
     const limit = options.limit ?? 10;
+    const targetPoolSize = limit + 10;
     const movieSlug = movie?.slug || '';
     const tmdbRawId = movie?.tmdb?.id || (movieSlug.startsWith('tmdb-') ? movieSlug.replace(/^tmdb-/, '') : '');
-    const cacheKey = `related:v2:${movieSlug || tmdbRawId || movie?.name || 'unknown'}:${limit}`;
+    const cacheKey = `related:v3:${movieSlug || tmdbRawId || movie?.name || 'unknown'}:${limit}`;
 
     const baseList = await fetchWithCache(
       cacheKey,
       async () => {
         const excludeSet = new Set<string>(
-          [movieSlug, tmdbRawId ? `tmdb-${tmdbRawId}` : '', ...(options.excludeSlugs || [])].filter(Boolean)
+          [movieSlug, tmdbRawId ? `tmdb-${tmdbRawId}` : ''].filter(Boolean)
         );
-        const excludeTitles = new Set<string>(
+        const excludeTitleSet = new Set<string>(
           [movie?.name, movie?.origin_name]
             .filter(Boolean)
             .map((t: string) => t.toLowerCase().trim())
@@ -2336,7 +2342,7 @@ export const api = {
             ? 'tv'
             : 'movie';
 
-        // 1. Resolve TMDB ID if missing
+        // 1. Resolve TMDB ID & media type if missing
         let resolvedTmdbId: string | number | undefined = tmdbRawId || undefined;
         let resolvedMediaType: 'movie' | 'tv' = mediaType;
         if (!resolvedTmdbId && TMDB_ENABLED && movie) {
@@ -2351,99 +2357,104 @@ export const api = {
           }
         }
 
-        // 2. Build PhimAPI genre/category targets from normalized movie categories
-        const rawCats = Array.isArray(movie?.category)
-          ? movie.category
-          : movie?.category && typeof movie.category === 'object'
-          ? Object.values(movie.category)
-          : [];
-
-        const genreTargets: { kind: 'genre' | 'category'; slug: string }[] = [];
-        const seenTargets = new Set<string>();
-        for (const cat of rawCats as any[]) {
-          const targets = resolvePhimApiGenreTargets(cat?.slug || toSlug(cat?.name || ''));
-          for (const t of targets) {
-            const key = `${t.kind}:${t.slug}`;
-            if (!seenTargets.has(key)) {
-              seenTargets.add(key);
-              genreTargets.push(t);
-            }
-          }
-          if (genreTargets.length >= 3) break;
-        }
-
-        // 3. Fetch TMDB recommendations/similar and PhimAPI genre/category matches in parallel
-        const tmdbPromise = resolvedTmdbId
-          ? getTmdbRecommendations(resolvedTmdbId, resolvedMediaType, limit).catch(() => [])
-          : Promise.resolve([] as NormalizedMovie[]);
-
-        const phimapiPromises = genreTargets.slice(0, 2).map((target) =>
-          (target.kind === 'category'
-            ? api.getByCategory(target.slug, 1)
-            : api.getByGenre(target.slug, 1)
-          )
-            .then((r) => r?.items || [])
-            .catch(() => [] as NormalizedMovie[])
-        );
-
-        const [tmdbItems, ...phimapiBatches] = await Promise.all([
-          tmdbPromise,
-          ...phimapiPromises,
-        ]);
-
-        const phimapiItems: NormalizedMovie[] = phimapiBatches.flat();
-
-        // 4. Country fallback if PhimAPI genre batches yielded few items
-        if (phimapiItems.length < 4 && Array.isArray(movie?.country) && movie.country.length > 0) {
-          const rawCountrySlug = movie.country[0]?.slug || toSlug(movie.country[0]?.name || '');
-          const countrySlug = resolvePhimApiCountrySlug(rawCountrySlug);
-          if (countrySlug) {
-            try {
-              const countryRes = await api.getByCountry(countrySlug, 1);
-              if (countryRes?.items?.length) {
-                phimapiItems.push(...countryRes.items);
-              }
-            } catch {
-              // ignore country fallback error
-            }
-          }
-        }
-
-        // 5. Interleave TMDB recommendations + PhimAPI genre matches cleanly & deduplicate
         const merged: NormalizedMovie[] = [];
         const seenSlugs = new Set<string>(excludeSet);
-        const seenTitleKeys = new Set<string>(excludeTitles);
+        const seenTitleKeys = new Set<string>(excludeTitleSet);
 
         const tryPush = (item: NormalizedMovie | undefined) => {
-          if (!item || merged.length >= limit + 6) return;
+          if (!item || merged.length >= targetPoolSize) return;
           const itemSlug = item.slug || '';
-          const itemTmdbSlug = item.tmdb?.id ? `tmdb-${item.tmdb.id}` : '';
-          const titleKey = (item.name || item.origin_name || '').toLowerCase().trim();
+          const itemTmdbSlug = item.tmdb?.id ? `tmdb-${String(item.tmdb.id).replace(/^tmdb-/, '')}` : '';
+          const itemTitles = [item.name, item.origin_name]
+            .filter(Boolean)
+            .map((t: string) => t.toLowerCase().trim());
 
           if (itemSlug && seenSlugs.has(itemSlug)) return;
           if (itemTmdbSlug && seenSlugs.has(itemTmdbSlug)) return;
-          if (titleKey && seenTitleKeys.has(titleKey)) return;
+          if (itemTitles.some((t) => seenTitleKeys.has(t))) return;
 
           if (itemSlug) seenSlugs.add(itemSlug);
           if (itemTmdbSlug) seenSlugs.add(itemTmdbSlug);
-          if (titleKey) seenTitleKeys.add(titleKey);
+          for (const t of itemTitles) seenTitleKeys.add(t);
           merged.push(item);
         };
 
-        const maxLen = Math.max(tmdbItems.length, phimapiItems.length);
-        for (let i = 0; i < maxLen && merged.length < limit + 6; i++) {
-          if (i < tmdbItems.length) tryPush(tmdbItems[i]);
-          if (i < phimapiItems.length) tryPush(phimapiItems[i]);
+        // 2. Primary source: TMDB Recommendations first, then TMDB Similar (single append_to_response request)
+        if (resolvedTmdbId) {
+          const tmdbItems = await getTmdbRecommendations(resolvedTmdbId, resolvedMediaType, targetPoolSize).catch(
+            () => [] as NormalizedMovie[]
+          );
+          for (const item of tmdbItems) {
+            if (merged.length >= targetPoolSize) break;
+            tryPush(item);
+          }
         }
 
-        // 6. Guaranteed popular fallback (Trending + Newly Updated)
-        if (merged.length < limit) {
+        // 3. Fallback only if TMDB Recommendations + Similar did not fill the requested pool
+        if (merged.length < targetPoolSize) {
+          const rawCats = Array.isArray(movie?.category)
+            ? movie.category
+            : movie?.category && typeof movie.category === 'object'
+            ? Object.values(movie.category)
+            : [];
+
+          const genreTargets: { kind: 'genre' | 'category'; slug: string }[] = [];
+          const seenTargets = new Set<string>();
+          for (const cat of rawCats as any[]) {
+            const targets = resolvePhimApiGenreTargets(cat?.slug || toSlug(cat?.name || ''));
+            for (const t of targets) {
+              const key = `${t.kind}:${t.slug}`;
+              if (!seenTargets.has(key)) {
+                seenTargets.add(key);
+                genreTargets.push(t);
+              }
+            }
+            if (genreTargets.length >= 2) break;
+          }
+
+          if (genreTargets.length > 0) {
+            const phimapiBatches = await Promise.all(
+              genreTargets.map((target) =>
+                (target.kind === 'category'
+                  ? api.getByCategory(target.slug, 1)
+                  : api.getByGenre(target.slug, 1)
+                )
+                  .then((r) => r?.items || [])
+                  .catch(() => [] as NormalizedMovie[])
+              )
+            );
+            for (const item of phimapiBatches.flat()) {
+              if (merged.length >= targetPoolSize) break;
+              tryPush(item);
+            }
+          }
+
+          // Country fallback if genre matches still left slots open
+          if (merged.length < targetPoolSize && Array.isArray(movie?.country) && movie.country.length > 0) {
+            const rawCountrySlug = movie.country[0]?.slug || toSlug(movie.country[0]?.name || '');
+            const countrySlug = resolvePhimApiCountrySlug(rawCountrySlug);
+            if (countrySlug) {
+              try {
+                const countryRes = await api.getByCountry(countrySlug, 1);
+                for (const item of countryRes?.items || []) {
+                  if (merged.length >= targetPoolSize) break;
+                  tryPush(item);
+                }
+              } catch {
+                // ignore country fallback error
+              }
+            }
+          }
+        }
+
+        // 4. Guaranteed popular fallback (Trending + Newly Updated)
+        if (merged.length < targetPoolSize) {
           const [trendingFallback, newFallback] = await Promise.all([
             api.getTrendingTmdb('day').catch(() => [] as any[]),
             api.getNewUpdated(1).then((r) => r?.items || []).catch(() => [] as NormalizedMovie[]),
           ]);
           for (const item of [...trendingFallback, ...newFallback]) {
-            if (merged.length >= limit + 6) break;
+            if (merged.length >= targetPoolSize) break;
             tryPush(item);
           }
         }
@@ -2453,10 +2464,33 @@ export const api = {
       TTL.CATEGORY_LIST
     );
 
-    const extraExclude = new Set<string>(
+    const extraExcludeSlugs = new Set<string>(
       [movieSlug, ...(options.excludeSlugs || [])].filter(Boolean)
     );
-    return baseList.filter((m) => !extraExclude.has(m.slug)).slice(0, limit);
+    const extraExcludeTmdb = new Set<string>(
+      [
+        tmdbRawId ? String(tmdbRawId).replace(/^tmdb-/, '') : '',
+        ...(options.excludeTmdbIds || []).map((id) => String(id).replace(/^tmdb-/, '')),
+      ].filter(Boolean)
+    );
+    const extraExcludeTitles = new Set<string>(
+      [movie?.name, movie?.origin_name, ...(options.excludeTitles || [])]
+        .filter(Boolean)
+        .map((t: string) => t.toLowerCase().trim())
+    );
+
+    return baseList
+      .filter((m) => {
+        if (m.slug && extraExcludeSlugs.has(m.slug)) return false;
+        const mTmdb = m.tmdb?.id ? String(m.tmdb.id).replace(/^tmdb-/, '') : '';
+        if (mTmdb && extraExcludeTmdb.has(mTmdb)) return false;
+        const mTitles = [m.name, m.origin_name]
+          .filter(Boolean)
+          .map((t: string) => t.toLowerCase().trim());
+        if (mTitles.some((t) => extraExcludeTitles.has(t))) return false;
+        return true;
+      })
+      .slice(0, limit);
   },
 };
 
@@ -2541,37 +2575,42 @@ export async function getTmdbRecommendations(
   if (!cleanId) return [];
   const t = mediaType === 'tv' ? 'tv' : 'movie';
 
-  return fetchWithCache(
-    `tmdb_rec_v1_${t}_${cleanId}_${limit}`,
+  // Fetch both recommendations and similar in a single append_to_response request per language,
+  // cached independently of limit so Detail and Watch share the exact same TMDB response.
+  const fullPool = await fetchWithCache(
+    `tmdb_rec_v2_${t}_${cleanId}`,
     async () => {
-      const fetchPair = async (endpoint: 'recommendations' | 'similar') => {
-        const [viRes, enRes] = await Promise.all([
-          fetch(`https://api.themoviedb.org/3/${t}/${cleanId}/${endpoint}?api_key=${TMDB_KEY}&language=vi-VN&page=1`)
-            .then((r) => (r.ok ? r.json() : null))
-            .catch(() => null),
-          fetch(`https://api.themoviedb.org/3/${t}/${cleanId}/${endpoint}?api_key=${TMDB_KEY}&language=en-US&page=1`)
-            .then((r) => (r.ok ? r.json() : null))
-            .catch(() => null),
-        ]);
-        const viList: any[] = viRes?.results || [];
-        const enMap = new Map<number, any>((enRes?.results || []).map((m: any) => [m.id, m]));
-        const primaryList = viList.length > 0 ? viList : enRes?.results || [];
+      const [viData, enData] = await Promise.all([
+        fetch(`https://api.themoviedb.org/3/${t}/${cleanId}?api_key=${TMDB_KEY}&language=vi-VN&append_to_response=recommendations,similar`)
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null),
+        fetch(`https://api.themoviedb.org/3/${t}/${cleanId}?api_key=${TMDB_KEY}&language=en-US&append_to_response=recommendations,similar`)
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null),
+      ]);
+
+      const mergeEndpoint = (field: 'recommendations' | 'similar') => {
+        const viList: any[] = viData?.[field]?.results || [];
+        const enList: any[] = enData?.[field]?.results || [];
+        const enMap = new Map<number, any>(enList.map((m: any) => [m.id, m]));
+        const primaryList = viList.length > 0 ? viList : enList;
         return primaryList.map((m: any) => ({ m, enItem: enMap.get(m.id) }));
       };
 
-      let combinedPairs = await fetchPair('recommendations');
-      if (combinedPairs.length < limit) {
-        const similarPairs = await fetchPair('similar');
-        const seen = new Set(combinedPairs.map((p) => p.m.id));
-        for (const p of similarPairs) {
-          if (!seen.has(p.m.id)) {
-            seen.add(p.m.id);
-            combinedPairs.push(p);
-          }
-        }
+      // Strict priority: Recommendations (more precise) first, then Similar (broader genre/keyword match)
+      const recPairs = mergeEndpoint('recommendations');
+      const simPairs = mergeEndpoint('similar');
+      const seenIds = new Set<number>();
+      const orderedPairs: { m: any; enItem: any }[] = [];
+
+      for (const pair of [...recPairs, ...simPairs]) {
+        const id = pair.m?.id;
+        if (!id || seenIds.has(id) || String(id) === cleanId) continue;
+        seenIds.add(id);
+        orderedPairs.push(pair);
       }
 
-      return combinedPairs.slice(0, limit).map(({ m, enItem }) => {
+      return orderedPairs.map(({ m, enItem }) => {
         const posterPath = enItem?.poster_path || m.poster_path || '';
         const backdropPath = m.backdrop_path || enItem?.backdrop_path || '';
         const canonical = resolveCanonicalTitles({
@@ -2630,4 +2669,6 @@ export async function getTmdbRecommendations(
     },
     TTL.CATEGORY_LIST
   );
+
+  return fullPool.slice(0, limit);
 }

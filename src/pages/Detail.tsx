@@ -215,6 +215,54 @@ const extractSeriesName = (originName: string): string => {
     .trim();
 };
 
+const RELATED_PAGE_SIZE = 10;
+const MAX_RELATED_MOVIES = 30;
+
+const normalizeIdToken = (val: unknown): string => {
+  if (val === null || val === undefined) return "";
+  return String(val).replace(/^tmdb-/i, "").trim().toLowerCase();
+};
+
+const normalizeTitleToken = (val: unknown): string => {
+  if (typeof val !== "string") return "";
+  return val.toLowerCase().replace(/\s+/g, " ").trim();
+};
+
+const isSameMovieEntry = (candidate: any, current: any, routeSlug?: string): boolean => {
+  if (!candidate) return false;
+  const routeSlugNorm = (routeSlug || "").trim().toLowerCase();
+  const currentSlugNorm = (current?.slug || "").trim().toLowerCase();
+  const candSlugNorm = (candidate?.slug || "").trim().toLowerCase();
+
+  if (candSlugNorm && (candSlugNorm === routeSlugNorm || (currentSlugNorm && candSlugNorm === currentSlugNorm))) {
+    return true;
+  }
+
+  const routeIsTmdb = routeSlugNorm.startsWith("tmdb-") || /^\d+$/.test(routeSlugNorm);
+  const currentTmdbId = normalizeIdToken(current?.tmdb?.id || (routeIsTmdb ? routeSlugNorm : ""));
+  const candIsTmdb = candSlugNorm.startsWith("tmdb-") || /^\d+$/.test(candSlugNorm);
+  const candTmdbId = normalizeIdToken(candidate?.tmdb?.id || (candIsTmdb ? candSlugNorm : ""));
+
+  if (currentTmdbId && candTmdbId && currentTmdbId === candTmdbId) {
+    return true;
+  }
+
+  const currentTitles = new Set(
+    [normalizeTitleToken(current?.name), normalizeTitleToken(current?.origin_name)].filter(Boolean)
+  );
+  const candTitles = [normalizeTitleToken(candidate?.name), normalizeTitleToken(candidate?.origin_name)].filter(Boolean);
+  const currentYear = current?.year ? String(current.year).slice(0, 4) : "";
+  const candYear = candidate?.year ? String(candidate.year).slice(0, 4) : "";
+
+  if (currentTitles.size > 0 && candTitles.some((t) => currentTitles.has(t))) {
+    if (!currentYear || !candYear || currentYear === candYear) {
+      return true;
+    }
+  }
+
+  return false;
+};
+
 // Component LazyImage dùng cho ảnh diễn viên
 const LazyImage = ({ src, alt, className }: { src: string; alt: string; className: string }) => {
   return (
@@ -256,6 +304,7 @@ export default function Detail() {
   useDocumentTitle(pageTitle);
 
   const [relatedMovies, setRelatedMovies] = useState<any[]>([]);
+  const [visibleRelatedCount, setVisibleRelatedCount] = useState<number>(RELATED_PAGE_SIZE);
   const [collection, setCollection] = useState<any>(null);
   const [loadingRelated, setLoadingRelated] = useState(false);
   const [hasFetchedRelated, setHasFetchedRelated] = useState(false);
@@ -490,6 +539,7 @@ export default function Detail() {
         setHasFetchedRelated(false);
         setLoadingRelated(true);
         setRelatedMovies([]);
+        setVisibleRelatedCount(RELATED_PAGE_SIZE);
         setCollection(null);
       }
       try {
@@ -673,7 +723,7 @@ export default function Detail() {
                     if (!seenSlugs.has(resolved.slug)) {
                       seenSlugs.add(resolved.slug);
                       finalParts.push(resolved);
-                      if (resolved.slug !== slug) {
+                      if (!isSameMovieEntry(resolved, movie, slug) && String(part.id) !== normalizeIdToken(tmdbId)) {
                         uniqueResults.push(resolved);
                       }
                     } else {
@@ -714,7 +764,7 @@ export default function Detail() {
           if (seriesName.length > 2) {
             try {
               const searchRes = await api.search(seriesName, 1);
-              const items = (searchRes.items || []).filter((m: any) => m.slug !== slug);
+              const items = (searchRes.items || []).filter((m: any) => !isSameMovieEntry(m, movie, slug));
 
               const seriesNameLower = seriesName.toLowerCase();
               const seriesMatched = items.filter((m: any) => {
@@ -723,7 +773,11 @@ export default function Detail() {
               });
 
               seriesMatched.forEach((item: any) => {
-                if (relatedFromDB.length < 10 && !relatedFromDB.some(m => m.slug === item.slug)) {
+                if (
+                  relatedFromDB.length < MAX_RELATED_MOVIES &&
+                  !isSameMovieEntry(item, movie, slug) &&
+                  !relatedFromDB.some((m) => m.slug === item.slug)
+                ) {
                   relatedFromDB.push(item);
                 }
               });
@@ -733,27 +787,55 @@ export default function Detail() {
           }
         }
 
-        // --- Ưu tiên 3: Gợi ý từ TMDB Recommendations + PhimAPI thể loại + Fallback phim phổ biến ---
-        if (relatedFromDB.length < 10) {
+        // --- Ưu tiên 3: TMDB Recommendations trước, sau đó Similar, fallback PhimAPI thể loại / phổ biến ---
+        if (relatedFromDB.length < MAX_RELATED_MOVIES) {
           const recommended = await api.getRelatedMovies(movie, {
-            limit: 10 - relatedFromDB.length,
-            excludeSlugs: relatedFromDB.map((m) => m.slug).filter(Boolean),
+            limit: MAX_RELATED_MOVIES - relatedFromDB.length,
+            excludeSlugs: [slug || '', movie.slug || '', ...relatedFromDB.map((m) => m.slug)].filter(Boolean),
+            excludeTmdbIds: [movie.tmdb?.id, ...relatedFromDB.map((m) => m.tmdb?.id)].filter(Boolean),
+            excludeTitles: [
+              movie.name,
+              movie.origin_name,
+              ...relatedFromDB.flatMap((m) => [m.name, m.origin_name]),
+            ].filter(Boolean),
           });
           for (const item of recommended) {
-            if (relatedFromDB.length >= 10) break;
-            if (!relatedFromDB.some((m) => m.slug === item.slug)) {
+            if (relatedFromDB.length >= MAX_RELATED_MOVIES) break;
+            if (isSameMovieEntry(item, movie, slug)) continue;
+            const itemTmdb = normalizeIdToken(item.tmdb?.id);
+            const itemTitles = [normalizeTitleToken(item.name), normalizeTitleToken(item.origin_name)].filter(Boolean);
+            const isDup = relatedFromDB.some((m) => {
+              if (item.slug && m.slug === item.slug) return true;
+              const mTmdb = normalizeIdToken(m.tmdb?.id);
+              if (itemTmdb && mTmdb && itemTmdb === mTmdb) return true;
+              const mTitles = [normalizeTitleToken(m.name), normalizeTitleToken(m.origin_name)].filter(Boolean);
+              return itemTitles.some((t) => mTitles.includes(t));
+            });
+            if (!isDup) {
               relatedFromDB.push(item);
             }
           }
         }
 
-        if (isMounted) setRelatedMovies(relatedFromDB.slice(0, 10));
+        const cleanedRelated = relatedFromDB
+          .filter((item) => !isSameMovieEntry(item, movie, slug))
+          .slice(0, MAX_RELATED_MOVIES);
+
+        if (isMounted) setRelatedMovies(cleanedRelated);
       } catch (error) {
         if (!isMounted) return;
         console.warn("Failed to fetch related movies", error);
         try {
-          const fallback = await api.getRelatedMovies(movie, { limit: 10 });
-          if (isMounted) setRelatedMovies(fallback.slice(0, 10));
+          const fallback = await api.getRelatedMovies(movie, {
+            limit: MAX_RELATED_MOVIES,
+            excludeSlugs: [slug || '', movie.slug || ''].filter(Boolean),
+            excludeTmdbIds: [movie.tmdb?.id].filter(Boolean),
+            excludeTitles: [movie.name, movie.origin_name].filter(Boolean),
+          });
+          const cleanedFallback = fallback
+            .filter((item) => !isSameMovieEntry(item, movie, slug))
+            .slice(0, MAX_RELATED_MOVIES);
+          if (isMounted) setRelatedMovies(cleanedFallback);
         } catch {
           // keep empty if completely offline
         }
@@ -1680,16 +1762,34 @@ export default function Detail() {
                     ))}
                   </div>
                 ) : (
-                  <motion.div
-                    initial={{ opacity: 0, y: 12 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    transition={{ duration: 0.35 }}
-                    className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4 md:gap-6 gap-y-8 md:gap-y-10"
-                  >
-                    {relatedMovies.map((m, index) => (
-                      <MovieCard key={`${m.slug || m._id || 'related'}-${index}`} movie={m} />
-                    ))}
-                  </motion.div>
+                  <>
+                    <motion.div
+                      initial={{ opacity: 0, y: 12 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      transition={{ duration: 0.35 }}
+                      className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4 md:gap-6 gap-y-8 md:gap-y-10"
+                    >
+                      {relatedMovies.slice(0, visibleRelatedCount).map((m, index) => (
+                        <MovieCard key={`${m.slug || m._id || 'related'}-${index}`} movie={m} />
+                      ))}
+                    </motion.div>
+
+                    {visibleRelatedCount < relatedMovies.length && (
+                      <div className="mt-8 md:mt-10 flex justify-center">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setVisibleRelatedCount((prev) =>
+                              Math.min(prev + RELATED_PAGE_SIZE, relatedMovies.length)
+                            )
+                          }
+                          className="min-h-[44px] px-7 py-2.5 rounded-lg bg-white/5 hover:bg-[#E50914] border border-white/15 hover:border-[#E50914] text-white text-sm font-semibold transition-all cursor-pointer tabular-nums"
+                        >
+                          Xem thêm ({relatedMovies.length - visibleRelatedCount} phim)
+                        </button>
+                      </div>
+                    )}
+                  </>
                 )}
               </>
             )}
